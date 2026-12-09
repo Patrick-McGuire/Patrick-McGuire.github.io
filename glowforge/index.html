@@ -1,0 +1,588 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DXF → SVG for Glowforge</title>
+<style>
+  :root {
+    --bg: #f6f5f2; --card: #fff; --ink: #1d1d1b; --muted: #6b6a66; --line: #dddbd5;
+    --accent: #e8590c; --accent-ink: #fff; --ok: #2b8a3e; --warn: #b35c00;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); }
+  main { max-width: 980px; margin: 0 auto; padding: 28px 20px 60px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  #drop {
+    border: 2px dashed #c9c6bd; border-radius: 14px; background: var(--card);
+    padding: 44px 20px; text-align: center; cursor: pointer; transition: .15s;
+  }
+  #drop:hover, #drop.over { border-color: var(--accent); background: #fff7f2; }
+  #drop b { font-size: 18px; display: block; margin-bottom: 6px; }
+  #drop span { color: var(--muted); }
+  .opts { display: flex; flex-wrap: wrap; gap: 18px; align-items: center; margin: 14px 2px 22px; color: var(--muted); font-size: 14px; }
+  .opts label { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--card); }
+  .seg button { border: 0; background: none; padding: 5px 11px; font: inherit; color: var(--ink); cursor: pointer; }
+  .seg button + button { border-left: 1px solid var(--line); }
+  .seg button.on { background: var(--ink); color: #fff; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+  .head { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+  .name { font-weight: 600; word-break: break-all; }
+  .size { font-variant-numeric: tabular-nums; font-size: 17px; }
+  .size small { color: var(--muted); font-size: 13px; margin-left: 6px; }
+  .btn { background: var(--accent); color: var(--accent-ink); border: 0; border-radius: 8px; padding: 8px 16px; font: inherit; font-weight: 600; cursor: pointer; }
+  .btn:hover { filter: brightness(.95); }
+  .note { font-size: 13px; color: var(--muted); margin-top: 10px; }
+  .note.warn { color: var(--warn); }
+  .err { color: #c92a2a; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; font-size: 13px; color: var(--muted); }
+  .preview { background: repeating-conic-gradient(#f3f2ee 0 25%, #fff 0 50%) 0 0/16px 16px; border: 1px solid var(--line); border-radius: 8px; height: 340px; display: flex; align-items: center; justify-content: center; padding: 12px; }
+  .preview svg { max-width: 100%; max-height: 100%; width: auto; height: auto; }
+  .layers { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 10px; font-size: 13px; }
+  .layers label { display: inline-flex; gap: 5px; align-items: center; cursor: pointer; }
+  .sw { width: 11px; height: 11px; border-radius: 2px; display: inline-block; }
+  footer { color: var(--muted); font-size: 13px; margin-top: 28px; }
+  footer p { margin: 6px 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>DXF → SVG for Glowforge</h1>
+  <p class="sub">Drop SolidWorks DXFs, get true-scale SVGs. Everything runs in your browser; nothing is uploaded.</p>
+
+  <div id="drop" tabindex="0">
+    <b>Drop DXF files here</b>
+    <span>or click to choose · several at once is fine</span>
+    <input id="file" type="file" accept=".dxf" multiple hidden>
+  </div>
+
+  <div class="opts">
+    <span>DXF units:
+      <span class="seg" id="units">
+        <button data-u="auto" class="on">Auto</button><button data-u="mm">mm</button><button data-u="in">inch</button>
+      </span>
+    </span>
+    <label><input type="checkbox" id="auto"> Download automatically on drop</label>
+  </div>
+
+  <div id="out"></div>
+
+  <footer>
+    <p><b>Scale check:</b> the size shown above each preview is what the Glowforge app should show. If it looks 25.4× off, switch the units to mm or inch.</p>
+    <p>Supports lines, arcs, circles, polylines (with bulges), splines, ellipses and blocks. Text and dimensions are skipped. Separate DXF layers get separate colors, so each one becomes its own step in the Glowforge app.</p>
+  </footer>
+</main>
+
+<script>
+/* ===== DXF → SVG core (no DOM) ===== */
+const DXF = (() => {
+  const UNIT_MM = { 1: 25.4, 2: 304.8, 4: 1, 5: 10, 6: 1000, 8: 0.0000254, 9: 0.0254, 10: 914.4 };
+  const PALETTE = ['#000000', '#0050ff', '#e03131', '#2b8a3e', '#ae3ec9', '#f08c00', '#1098ad', '#d6336c', '#5c940d', '#7048e8'];
+
+  function tokenize(text) {
+    const lines = text.split(/\r?\n/);
+    const out = [];
+    for (let i = 0; i + 1 < lines.length; i += 2) out.push([parseInt(lines[i], 10), lines[i + 1].trim()]);
+    return out;
+  }
+
+  // Group pairs into sections → entity records [{type, codes: [[c,v],...]}]
+  function parse(text) {
+    if (text.startsWith('AutoCAD Binary DXF')) throw new Error('Binary DXF is not supported. Re-export as ASCII DXF.');
+    const t = tokenize(text);
+    const header = {}, layers = {}, blocks = {}, entities = [];
+    let i = 0;
+    const readRecord = () => {
+      const rec = { type: t[i][1], codes: [] };
+      i++;
+      while (i < t.length && t[i][0] !== 0) { rec.codes.push(t[i]); i++; }
+      return rec;
+    };
+    while (i < t.length) {
+      if (t[i][0] === 0 && t[i][1] === 'SECTION') {
+        const name = t[i + 1][1];
+        i += 2;
+        if (name === 'HEADER') {
+          let key = null;
+          while (i < t.length && !(t[i][0] === 0 && t[i][1] === 'ENDSEC')) {
+            if (t[i][0] === 9) key = t[i][1];
+            else if (key && header[key] === undefined) header[key] = t[i][1];
+            i++;
+          }
+        } else if (name === 'TABLES') {
+          while (i < t.length && !(t[i][0] === 0 && t[i][1] === 'ENDSEC')) {
+            if (t[i][0] === 0 && t[i][1] === 'LAYER') {
+              const r = readRecord();
+              const g = c => { const p = r.codes.find(x => x[0] === c); return p ? p[1] : undefined; };
+              const nm = g(2);
+              if (nm !== undefined) layers[nm] = { color: parseInt(g(62) || '7', 10), flags: parseInt(g(70) || '0', 10) };
+            } else i++;
+          }
+        } else if (name === 'BLOCKS' || name === 'ENTITIES') {
+          let cur = null;
+          while (i < t.length && !(t[i][0] === 0 && t[i][1] === 'ENDSEC')) {
+            if (t[i][0] !== 0) { i++; continue; }
+            const r = readRecord();
+            if (r.type === 'BLOCK') {
+              const g = c => { const p = r.codes.find(x => x[0] === c); return p ? p[1] : undefined; };
+              cur = { name: g(2), base: [num(g(10)), num(g(20))], ents: [] };
+              blocks[cur.name] = cur;
+            } else if (r.type === 'ENDBLK') cur = null;
+            else (name === 'BLOCKS' ? (cur ? cur.ents : []) : entities).push(r);
+          }
+        } else {
+          while (i < t.length && !(t[i][0] === 0 && t[i][1] === 'ENDSEC')) i++;
+        }
+      }
+      i++;
+    }
+    // Attach VERTEX records to their POLYLINE
+    const fold = list => {
+      const out = [];
+      for (let k = 0; k < list.length; k++) {
+        const r = list[k];
+        if (r.type === 'POLYLINE') {
+          r.verts = [];
+          while (k + 1 < list.length && list[k + 1].type === 'VERTEX') r.verts.push(list[++k]);
+          if (k + 1 < list.length && list[k + 1].type === 'SEQEND') k++;
+        }
+        out.push(r);
+      }
+      return out;
+    };
+    for (const b of Object.values(blocks)) b.ents = fold(b.ents);
+    return { header, layers, blocks, entities: fold(entities) };
+  }
+
+  const num = v => (v === undefined ? 0 : parseFloat(v));
+  const first = (r, c, d) => { const p = r.codes.find(x => x[0] === c); return p ? parseFloat(p[1]) : d; };
+  const str = (r, c, d) => { const p = r.codes.find(x => x[0] === c); return p ? p[1] : d; };
+  const all = (r, c) => r.codes.filter(x => x[0] === c).map(x => parseFloat(x[1]));
+
+  // Affine matrix [a,b,c,d,e,f]: x' = a x + c y + e, y' = b x + d y + f
+  const I = [1, 0, 0, 1, 0, 0];
+  const mul = (m, n) => [
+    m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1],
+    m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3],
+    m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]];
+  const ap = (m, p) => [m[0] * p[0] + m[2] * p[1] + m[4], m[1] * p[0] + m[3] * p[1] + m[5]];
+  const det = m => m[0] * m[3] - m[1] * m[2];
+  const isSimilar = m => Math.abs(Math.hypot(m[0], m[1]) - Math.hypot(m[2], m[3])) < 1e-9 * (1 + Math.hypot(m[0], m[1])) && Math.abs(m[0] * m[2] + m[1] * m[3]) < 1e-9 * (1 + m[0] * m[0] + m[1] * m[1]);
+  // OCS for 2D entities: extrusion (0,0,-1) mirrors X
+  const ocs = r => (first(r, 230, 1) < 0 ? [-1, 0, 0, 1, 0, 0] : I);
+
+  // Primitives: {k:'L', a, b} | {k:'A', a, b, r, large, ccw} | {k:'P', pts} | {k:'C', c, r}
+  function ccwSweep(a0, a1) {
+    let s = a1 - a0;
+    while (s <= 1e-12) s += 2 * Math.PI;
+    while (s > 2 * Math.PI + 1e-12) s -= 2 * Math.PI;
+    return s;
+  }
+  function arcPrim(m, c, r, a0, sweep) {
+    // signed sweep in radians: positive = counterclockwise in the local frame
+    const pt = t => [c[0] + r * Math.cos(t), c[1] + r * Math.sin(t)];
+    if (!isSimilar(m)) return [{ k: 'P', pts: sample(t => ap(m, pt(t)), a0, a0 + sweep, Math.max(16, Math.ceil(Math.abs(sweep) * 24))) }];
+    const s = Math.hypot(m[0], m[1]);
+    const ccw = (sweep > 0) === (det(m) > 0);
+    const out = [];
+    // split sweeps ≥ 180° so endpoints never coincide and arc flags stay unambiguous
+    const n = Math.abs(sweep) > Math.PI - 1e-9 ? 2 : 1;
+    for (let k = 0; k < n; k++) {
+      const t0 = a0 + sweep * k / n, t1 = a0 + sweep * (k + 1) / n;
+      out.push({ k: 'A', a: ap(m, pt(t0)), b: ap(m, pt(t1)), r: r * s, large: false, ccw });
+    }
+    return out;
+  }
+  function sample(f, t0, t1, n) {
+    const pts = [];
+    for (let k = 0; k <= n; k++) pts.push(f(t0 + (t1 - t0) * k / n));
+    return pts;
+  }
+  function bulgeSeg(m, p, q, b) {
+    if (Math.abs(b) < 1e-12) return [{ k: 'L', a: ap(m, p), b: ap(m, q) }];
+    const th = 4 * Math.atan(b); // signed included angle
+    const dx = q[0] - p[0], dy = q[1] - p[1], ch = Math.hypot(dx, dy);
+    if (ch < 1e-12) return [];
+    const r = ch / (2 * Math.sin(Math.abs(th) / 2));
+    const mid = [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2];
+    const h = r * Math.cos(Math.abs(th) / 2);
+    const sgn = b > 0 ? 1 : -1;
+    const c = [mid[0] - sgn * h * dy / ch, mid[1] + sgn * h * dx / ch];
+    const a0 = Math.atan2(p[1] - c[1], p[0] - c[0]);
+    return arcPrim(m, c, r, a0, th);
+  }
+  function deBoor(deg, knots, ctrl, w, t) {
+    const n = ctrl.length - 1;
+    let s = deg;
+    while (s < n && t >= knots[s + 1]) s++;
+    const d = [];
+    for (let j = 0; j <= deg; j++) {
+      const P = ctrl[s - deg + j], wt = w[s - deg + j];
+      d.push([P[0] * wt, P[1] * wt, wt]);
+    }
+    for (let r = 1; r <= deg; r++) {
+      for (let j = deg; j >= r; j--) {
+        const i = s - deg + j;
+        const den = knots[i + deg - r + 1] - knots[i];
+        const a = den === 0 ? 0 : (t - knots[i]) / den;
+        for (let k = 0; k < 3; k++) d[j][k] = (1 - a) * d[j - 1][k] + a * d[j][k];
+      }
+    }
+    return [d[deg][0] / d[deg][2], d[deg][1] / d[deg][2]];
+  }
+
+  function entityPrims(r, m, doc, skipped, depth) {
+    const L = (x, y) => [first(r, x, 0), first(r, y, 0)];
+    switch (r.type) {
+      case 'LINE': return [{ k: 'L', a: ap(m, L(10, 20)), b: ap(m, L(11, 21)) }];
+      case 'CIRCLE': {
+        const mm = mul(m, ocs(r)), c = L(10, 20), rad = first(r, 40, 0);
+        if (isSimilar(mm)) return [{ k: 'C', c: ap(mm, c), r: rad * Math.hypot(mm[0], mm[1]) }];
+        return [{ k: 'P', pts: sample(t => ap(mm, [c[0] + rad * Math.cos(t), c[1] + rad * Math.sin(t)]), 0, 2 * Math.PI, 96), closed: true }];
+      }
+      case 'ARC': {
+        const mm = mul(m, ocs(r));
+        const a0 = first(r, 50, 0) * Math.PI / 180;
+        return arcPrim(mm, L(10, 20), first(r, 40, 0), a0, ccwSweep(a0, first(r, 51, 360) * Math.PI / 180));
+      }
+      case 'LWPOLYLINE': {
+        const mm = mul(m, ocs(r));
+        const xs = all(r, 10), ys = all(r, 20);
+        // bulges are per-vertex and optional: walk codes in order
+        const bul = new Array(xs.length).fill(0);
+        let vi = -1;
+        for (const [c, v] of r.codes) { if (c === 10) vi++; else if (c === 42 && vi >= 0) bul[vi] = parseFloat(v); }
+        const pts = xs.map((x, k) => [x, ys[k]]);
+        const closed = (first(r, 70, 0) & 1) === 1;
+        return polyPrims(mm, pts, bul, closed);
+      }
+      case 'POLYLINE': {
+        const flags = first(r, 70, 0);
+        if (flags & (16 | 64)) { skipped['POLYLINE (3D mesh)'] = (skipped['POLYLINE (3D mesh)'] || 0) + 1; return []; }
+        const mm = (flags & 8) ? m : mul(m, ocs(r));
+        const vs = (r.verts || []).filter(v => !(first(v, 70, 0) & 16)); // skip spline frame control points
+        return polyPrims(mm, vs.map(v => [first(v, 10, 0), first(v, 20, 0)]), vs.map(v => first(v, 42, 0)), (flags & 1) === 1);
+      }
+      case 'ELLIPSE': {
+        const c = L(10, 20), M = L(11, 21), ratio = first(r, 40, 1);
+        let t0 = first(r, 41, 0), t1 = first(r, 42, 2 * Math.PI);
+        const flip = first(r, 230, 1) < 0 ? -1 : 1;
+        const mn = [-M[1] * ratio * flip, M[0] * ratio * flip];
+        while (t1 <= t0) t1 += 2 * Math.PI;
+        const full = Math.abs(t1 - t0 - 2 * Math.PI) < 1e-9;
+        const n = Math.max(24, Math.ceil((t1 - t0) * 30));
+        return [{ k: 'P', pts: sample(t => ap(m, [c[0] + M[0] * Math.cos(t) + mn[0] * Math.sin(t), c[1] + M[1] * Math.cos(t) + mn[1] * Math.sin(t)]), t0, t1, n), closed: full }];
+      }
+      case 'SPLINE': {
+        const deg = first(r, 71, 3);
+        const knots = all(r, 40);
+        const cx = all(r, 10), cy = all(r, 20);
+        const ctrl = cx.map((x, k) => [x, cy[k]]);
+        let w = all(r, 41);
+        if (w.length !== ctrl.length) w = ctrl.map(() => 1);
+        if (ctrl.length > deg && knots.length === ctrl.length + deg + 1) {
+          const ta = knots[deg], tb = knots[ctrl.length];
+          const n = Math.max(64, (ctrl.length - deg) * 48);
+          const pts = sample(t => ap(m, deBoor(deg, knots, ctrl, w, Math.min(t, tb - 1e-12 * (tb - ta)))), ta, tb, n);
+          pts[pts.length - 1] = ap(m, ctrl[ctrl.length - 1]);
+          if (knots[0] === ta) pts[0] = ap(m, ctrl[0]); // clamped: exact endpoints
+          return [{ k: 'P', pts }];
+        }
+        const fx = all(r, 11), fy = all(r, 21);
+        if (fx.length > 1) {
+          // fit points only: smooth centripetal Catmull-Rom through them
+          const F = fx.map((x, k) => [x, fy[k]]);
+          const pts = [F[0]];
+          for (let k = 0; k < F.length - 1; k++) {
+            const p0 = F[Math.max(k - 1, 0)], p1 = F[k], p2 = F[k + 1], p3 = F[Math.min(k + 2, F.length - 1)];
+            const d = (a, b) => Math.max(Math.sqrt(Math.hypot(b[0] - a[0], b[1] - a[1])), 1e-9);
+            const t1 = d(p0, p1), t2 = t1 + d(p1, p2), t3 = t2 + d(p2, p3);
+            const lerp = (a, b, ta, tb, t) => [a[0] + (b[0] - a[0]) * (t - ta) / (tb - ta), a[1] + (b[1] - a[1]) * (t - ta) / (tb - ta)];
+            for (let j = 1; j <= 16; j++) {
+              const t = t1 + (t2 - t1) * j / 16;
+              const A1 = k === 0 ? p1 : lerp(p0, p1, 0, t1, t), A2 = lerp(p1, p2, t1, t2, t), A3 = k + 2 >= F.length ? p2 : lerp(p2, p3, t2, t3, t);
+              const B1 = k === 0 ? A2 : lerp(A1, A2, 0, t2, t), B2 = k + 2 >= F.length ? A2 : lerp(A2, A3, t1, t3, t);
+              pts.push(lerp(B1, B2, t1, t2, t));
+            }
+          }
+          return [{ k: 'P', pts: pts.map(q => ap(m, q)) }];
+        }
+        return [];
+      }
+      case 'INSERT': {
+        const b = doc.blocks[str(r, 2, '')];
+        if (!b || depth > 20) return [];
+        const sx = first(r, 41, 1), sy = first(r, 42, 1), rot = first(r, 50, 0) * Math.PI / 180;
+        const p = L(10, 20);
+        const cs = Math.cos(rot), sn = Math.sin(rot);
+        let bm = [cs * sx, sn * sx, -sn * sy, cs * sy, p[0], p[1]];
+        bm = mul(bm, [1, 0, 0, 1, -b.base[0], -b.base[1]]);
+        const mm = mul(mul(m, ocs(r)), bm);
+        const out = [];
+        const insLayer = str(r, 8, '0');
+        for (const e of b.ents) {
+          if (str(e, 60, '0') === '1') continue;
+          const lay = str(e, 8, '0');
+          for (const pr of entityPrims(e, mm, doc, skipped, depth + 1)) { pr.layer = lay === '0' ? insLayer : lay; out.push(pr); }
+        }
+        return out;
+      }
+      default:
+        skipped[r.type] = (skipped[r.type] || 0) + 1;
+        return [];
+    }
+  }
+  function polyPrims(m, pts, bul, closed) {
+    const out = [];
+    const n = pts.length;
+    for (let k = 0; k < (closed ? n : n - 1); k++) {
+      const p = pts[k], q = pts[(k + 1) % n];
+      if (Math.hypot(q[0] - p[0], q[1] - p[1]) < 1e-12) continue;
+      out.push(...bulgeSeg(m, p, q, bul[k] || 0));
+    }
+    return out;
+  }
+
+  // Chain primitives sharing endpoints into continuous paths (fewer pierces, cleaner cuts)
+  function chain(prims, tol) {
+    const segs = [], closedShapes = [];
+    for (const p of prims) {
+      if (p.k === 'C' || (p.k === 'P' && p.closed)) closedShapes.push(p);
+      else segs.push(p);
+    }
+    const start = p => p.k === 'P' ? p.pts[0] : p.a;
+    const end = p => p.k === 'P' ? p.pts[p.pts.length - 1] : p.b;
+    const rev = p => p.k === 'L' ? { ...p, a: p.b, b: p.a } : p.k === 'A' ? { ...p, a: p.b, b: p.a, ccw: !p.ccw } : { ...p, pts: p.pts.slice().reverse() };
+    const key = q => Math.round(q[0] / tol) + ',' + Math.round(q[1] / tol);
+    const near = (u, v) => Math.abs(u[0] - v[0]) <= tol && Math.abs(u[1] - v[1]) <= tol;
+    const idx = new Map();
+    const add = (q, i) => {
+      const kx = Math.round(q[0] / tol), ky = Math.round(q[1] / tol);
+      for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+        const kk = (kx + dx) + ',' + (ky + dy);
+        if (!idx.has(kk)) idx.set(kk, []);
+        idx.get(kk).push(i);
+      }
+    };
+    segs.forEach((s, i) => { add(start(s), i); add(end(s), i); });
+    const used = new Uint8Array(segs.length);
+    const paths = [];
+    for (let i = 0; i < segs.length; i++) {
+      if (used[i]) continue;
+      used[i] = 1;
+      let path = [segs[i]];
+      const grow = () => {
+        for (;;) {
+          const q = end(path[path.length - 1]);
+          let nx = null;
+          for (const j of idx.get(key(q)) || []) {
+            if (used[j]) continue;
+            if (near(start(segs[j]), q)) { nx = segs[j]; used[j] = 1; break; }
+            if (near(end(segs[j]), q)) { nx = rev(segs[j]); used[j] = 1; break; }
+          }
+          if (!nx) return;
+          path.push(nx);
+        }
+      };
+      grow();
+      if (!near(end(path[path.length - 1]), start(path[0]))) {
+        path = path.reverse().map(rev);
+        grow();
+      }
+      paths.push({ segs: path, closed: near(end(path[path.length - 1]), start(path[0])) });
+    }
+    return { paths, closedShapes };
+  }
+
+  function convert(text, unitChoice) {
+    const doc = parse(text);
+    const insunits = parseInt(doc.header.$INSUNITS || '0', 10);
+    const measurement = doc.header.$MEASUREMENT; // 0 imperial, 1 metric
+    let scale, unitNote, unitSource;
+    if (unitChoice === 'mm') { scale = 1; unitSource = 'set by you'; }
+    else if (unitChoice === 'in') { scale = 25.4; unitSource = 'set by you'; }
+    else if (UNIT_MM[insunits]) { scale = UNIT_MM[insunits]; unitSource = 'from file'; }
+    else if (measurement === '0') { scale = 25.4; unitSource = 'guessed: file says imperial'; }
+    else { scale = 1; unitSource = 'guessed: file has no units'; unitNote = 'This file does not say its units, so mm was assumed. Check the size.'; }
+    const unitName = { 1: 'in', 2: 'ft', 4: 'mm', 5: 'cm', 6: 'm', 8: 'µin', 9: 'mil', 10: 'yd' };
+    const fileUnit = unitChoice === 'mm' ? 'mm' : unitChoice === 'in' ? 'in' : (UNIT_MM[insunits] ? unitName[insunits] : (scale === 25.4 ? 'in' : 'mm'));
+
+    const skipped = {};
+    const prims = [];
+    const S = [scale, 0, 0, scale, 0, 0];
+    for (const e of doc.entities) {
+      if (str(e, 60, '0') === '1') continue; // invisible
+      if (str(e, 67, '0') === '1') { skipped['paper-space entity'] = (skipped['paper-space entity'] || 0) + 1; continue; }
+      const lay = str(e, 8, '0');
+      for (const p of entityPrims(e, S, doc, skipped, 0)) { if (!p.layer) p.layer = lay; prims.push(p); }
+    }
+    const layerNames = [...new Set(prims.map(p => p.layer))];
+    const layerInfo = layerNames.map(n => {
+      const L = doc.layers[n];
+      const off = L ? (L.color < 0 || (L.flags & 1) === 1) : false;
+      return { name: n, count: prims.filter(p => p.layer === n).length, off };
+    });
+    return { prims, layers: layerInfo, skipped, scale, unitSource, unitNote, fileUnit };
+  }
+
+  function bbox(prims) {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    const inc = q => { x0 = Math.min(x0, q[0]); y0 = Math.min(y0, q[1]); x1 = Math.max(x1, q[0]); y1 = Math.max(y1, q[1]); };
+    for (const p of prims) {
+      if (p.k === 'L') { inc(p.a); inc(p.b); }
+      else if (p.k === 'P') p.pts.forEach(inc);
+      else if (p.k === 'C') { inc([p.c[0] - p.r, p.c[1] - p.r]); inc([p.c[0] + p.r, p.c[1] + p.r]); }
+      else if (p.k === 'A') {
+        inc(p.a); inc(p.b);
+        // include axis extremes the arc passes through
+        const c = arcCenter(p);
+        const a0 = Math.atan2(p.a[1] - c[1], p.a[0] - c[0]), a1 = Math.atan2(p.b[1] - c[1], p.b[0] - c[0]);
+        for (let q = 0; q < 4; q++) {
+          const t = q * Math.PI / 2;
+          if (angleBetween(t, a0, a1, p.ccw)) inc([c[0] + p.r * Math.cos(t), c[1] + p.r * Math.sin(t)]);
+        }
+      }
+    }
+    return [x0, y0, x1, y1];
+  }
+  function arcCenter(p) {
+    const dx = p.b[0] - p.a[0], dy = p.b[1] - p.a[1], ch = Math.hypot(dx, dy);
+    const h = Math.sqrt(Math.max(0, p.r * p.r - ch * ch / 4));
+    const s = (p.ccw ? 1 : -1) * (p.large ? -1 : 1);
+    return [(p.a[0] + p.b[0]) / 2 - s * h * dy / ch, (p.a[1] + p.b[1]) / 2 + s * h * dx / ch];
+  }
+  function angleBetween(t, a0, a1, ccw) {
+    const norm = x => ((x % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+    return ccw ? norm(t - a0) <= norm(a1 - a0) : norm(a0 - t) <= norm(a0 - a1);
+  }
+
+  function toSVG(res, visibleLayers) {
+    const prims = res.prims.filter(p => visibleLayers.has(p.layer));
+    if (!prims.length) return null;
+    const [x0, y0, x1, y1] = bbox(prims);
+    const W = Math.max(x1 - x0, 1e-3), H = Math.max(y1 - y0, 1e-3);
+    const f = v => (Math.round(v * 10000) / 10000).toString();
+    const X = q => f(q[0] - x0), Y = q => f(y1 - q[1]);
+    const P = q => X(q) + ' ' + Y(q);
+    const multi = res.layers.length > 1;
+    const color = {};
+    res.layers.forEach((l, i) => { color[l.name] = multi ? PALETTE[i % PALETTE.length] : '#000000'; });
+    const tol = Math.max(W, H) * 1e-6 + 1e-4;
+    let body = '';
+    for (const L of res.layers) {
+      if (!visibleLayers.has(L.name)) continue;
+      const { paths, closedShapes } = chain(prims.filter(p => p.layer === L.name), tol);
+      let d = '';
+      for (const path of paths) {
+        const s0 = path.segs[0];
+        d += 'M' + P(s0.k === 'P' ? s0.pts[0] : s0.a);
+        for (const s of path.segs) {
+          if (s.k === 'L') d += 'L' + P(s.b);
+          else if (s.k === 'A') d += 'A' + f(s.r) + ' ' + f(s.r) + ' 0 ' + (s.large ? 1 : 0) + ' ' + (s.ccw ? 0 : 1) + ' ' + P(s.b);
+          else d += 'L' + s.pts.slice(1).map(P).join(' ');
+        }
+        if (path.closed) d += 'Z';
+      }
+      for (const s of closedShapes) {
+        if (s.k === 'C') {
+          const a = [s.c[0] + s.r, s.c[1]], b = [s.c[0] - s.r, s.c[1]];
+          d += 'M' + P(a) + 'A' + f(s.r) + ' ' + f(s.r) + ' 0 0 0 ' + P(b) + 'A' + f(s.r) + ' ' + f(s.r) + ' 0 0 0 ' + P(a) + 'Z';
+        } else d += 'M' + s.pts.map(P).join('L') + 'Z';
+      }
+      body += `  <path id="${esc(L.name)}" d="${d}" fill="none" stroke="${color[L.name]}" stroke-width="0.1" stroke-linecap="round" stroke-linejoin="round"/>\n`;
+    }
+    const svg = `<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="${f(W)}mm" height="${f(H)}mm" viewBox="0 0 ${f(W)} ${f(H)}">\n${body}</svg>\n`;
+    return { svg, W, H, color };
+  }
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])).replace(/\s/g, '_');
+
+  return { convert, toSVG, PALETTE };
+})();
+/* ===== end core ===== */
+
+if (typeof document !== 'undefined') {
+  const $ = s => document.querySelector(s);
+  const drop = $('#drop'), input = $('#file'), out = $('#out'), autoBox = $('#auto');
+  let unitChoice = localStorage.getItem('gf-units') || 'auto';
+  autoBox.checked = localStorage.getItem('gf-auto') !== '0';
+  autoBox.onchange = () => localStorage.setItem('gf-auto', autoBox.checked ? '1' : '0');
+  const setUnitButtons = () => document.querySelectorAll('#units button').forEach(b => b.classList.toggle('on', b.dataset.u === unitChoice));
+  setUnitButtons();
+  const items = [];
+  document.querySelectorAll('#units button').forEach(b => b.onclick = () => {
+    unitChoice = b.dataset.u; localStorage.setItem('gf-units', unitChoice); setUnitButtons();
+    items.forEach(it => it.render(false));
+  });
+
+  drop.onclick = () => input.click();
+  drop.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') input.click(); };
+  input.onchange = () => { handle([...input.files]); input.value = ''; };
+  ['dragenter', 'dragover'].forEach(ev => document.addEventListener(ev, e => { e.preventDefault(); drop.classList.add('over'); }));
+  ['dragleave', 'drop'].forEach(ev => document.addEventListener(ev, e => { e.preventDefault(); if (ev === 'drop' || e.target === drop) drop.classList.remove('over'); }));
+  document.addEventListener('drop', e => handle([...e.dataTransfer.files]));
+
+  function download(name, svg) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
+    a.download = name.replace(/\.dxf$/i, '') + '.svg';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  }
+
+  async function handle(files) {
+    files = files.filter(f => /\.dxf$/i.test(f.name));
+    for (const f of files.reverse()) {
+      const text = await f.text();
+      const card = document.createElement('div');
+      card.className = 'card';
+      out.prepend(card);
+      const it = { name: f.name, text, card, hidden: null, render };
+      items.push(it);
+      it.render(autoBox.checked);
+    }
+  }
+
+  function render(autoDl) {
+    const it = this;
+    const fmt = (v, d) => v.toFixed(d);
+    try {
+      const res = DXF.convert(it.text, unitChoice);
+      if (it.hidden === null) it.hidden = new Set(res.layers.filter(l => l.off).map(l => l.name));
+      const vis = new Set(res.layers.map(l => l.name).filter(n => !it.hidden.has(n)));
+      const s = DXF.toSVG(res, vis);
+      const skippedTxt = Object.entries(res.skipped).map(([k, v]) => `${v} ${k}`).join(', ');
+      it.card.innerHTML = `
+        <div class="head">
+          <div><div class="name"></div>
+            <div class="size">${s ? `${fmt(s.W, 2)} × ${fmt(s.H, 2)} mm<small>${fmt(s.W / 25.4, 3)} × ${fmt(s.H / 25.4, 3)} in</small>` : '<span class="err">Nothing to cut</span>'}</div>
+          </div>
+          ${s ? '<button class="btn">Download SVG</button>' : ''}
+        </div>
+        <div class="preview">${s ? s.svg.replace(/^<\?xml[^>]*>\s*/, '').replace(/stroke-width="0.1"/g, 'stroke-width="1.5" vector-effect="non-scaling-stroke"') : ''}</div>
+        <div class="row" style="margin-top:10px">
+          <span>DXF units: <b>${res.fileUnit}</b> (${res.unitSource})</span>
+          <span>${res.prims.length} segments</span>
+          ${skippedTxt ? `<span>Skipped: ${skippedTxt}</span>` : ''}
+        </div>
+        ${res.layers.length > 1 ? `<div class="layers">${res.layers.map(l => `<label><input type="checkbox" data-l="${encodeURIComponent(l.name)}" ${it.hidden.has(l.name) ? '' : 'checked'}><span class="sw" style="background:${DXF.PALETTE[res.layers.indexOf(l) % DXF.PALETTE.length]}"></span>${l.name.replace(/[<&]/g, '')} (${l.count})</label>`).join('')}</div>` : ''}
+        ${res.unitNote && unitChoice === 'auto' ? `<div class="note warn">${res.unitNote}</div>` : ''}`;
+      it.card.querySelector('.name').textContent = it.name;
+      const btn = it.card.querySelector('.btn');
+      if (btn) btn.onclick = () => download(it.name, DXF.toSVG(res, new Set(res.layers.map(l => l.name).filter(n => !it.hidden.has(n)))).svg);
+      it.card.querySelectorAll('.layers input').forEach(cb => cb.onchange = () => {
+        const n = decodeURIComponent(cb.dataset.l);
+        cb.checked ? it.hidden.delete(n) : it.hidden.add(n);
+        it.render(false);
+      });
+      if (autoDl && s) download(it.name, s.svg);
+    } catch (e) {
+      it.card.innerHTML = `<div class="name"></div><div class="err" style="margin-top:6px">Could not read this file: ${String(e.message || e).replace(/[<&]/g, '')}</div>`;
+      it.card.querySelector('.name').textContent = it.name;
+    }
+  }
+}
+</script>
+</body>
+</html>
