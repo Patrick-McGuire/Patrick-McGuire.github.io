@@ -65,13 +65,16 @@
       </span>
     </span>
     <label><input type="checkbox" id="auto"> Download automatically on drop</label>
+    <label><input type="checkbox" id="annot"> Include text &amp; dimensions</label>
+    <span id="fontmsg"></span>
   </div>
 
   <div id="out"></div>
 
   <footer>
     <p><b>Scale check:</b> the size shown above each preview is what the Glowforge app should show. If it looks 25.4× off, switch the units to mm or inch.</p>
-    <p>Supports lines, arcs, circles, polylines (with bulges), splines, ellipses and blocks. Text and dimensions are skipped. Separate DXF layers get separate colors, so each one becomes its own step in the Glowforge app.</p>
+    <p>Supports lines, arcs, circles, polylines (with bulges), splines, ellipses and blocks. Separate DXF layers get separate colors, so each one becomes its own step in the Glowforge app.</p>
+    <p><b>Text &amp; dimensions</b> (off by default): text becomes filled outlines in the <a href="https://github.com/hikikomori82/osifont">osifont</a> CAD font, which the Glowforge engraves. Dimension and leader lines become strokes. Hatching is not supported.</p>
   </footer>
 </main>
 
@@ -329,10 +332,125 @@ const DXF = (() => {
         }
         return out;
       }
+      case 'SEQEND': case 'VIEWPORT': case 'ATTDEF': case 'POINT': return [];
+      case 'TEXT': case 'ATTRIB': case 'MTEXT': case 'DIMENSION': case 'SOLID': case 'TRACE': case 'LEADER': {
+        const o = doc.opts || {};
+        if (!o.annot) { const k = r.type === 'ATTRIB' ? 'TEXT' : r.type; skipped[k] = (skipped[k] || 0) + 1; return []; }
+        if (r.type === 'DIMENSION') {
+          const b = doc.blocks[str(r, 2, '')];
+          if (!b) { skipped.DIMENSION = (skipped.DIMENSION || 0) + 1; return []; }
+          const out = [];
+          for (const e of b.ents) for (const pr of entityPrims(e, m, doc, skipped, depth + 1)) { if (!pr.layer) pr.layer = str(e, 8, '0') === '0' ? str(r, 8, '0') : str(e, 8, '0'); out.push(pr); }
+          return out;
+        }
+        if (r.type === 'SOLID' || r.type === 'TRACE') {
+          const mm = mul(m, ocs(r));
+          const q = [L(10, 20), L(11, 21), L(13, 23), L(12, 22)].map(p => ap(mm, p));
+          return [{ k: 'F', cmds: [['M', q[0]], ['L', q[1]], ['L', q[2]], ['L', q[3]], ['Z']] }];
+        }
+        if (r.type === 'LEADER') {
+          const xs = all(r, 10), ys = all(r, 20), out = [];
+          for (let k = 0; k + 1 < xs.length; k++) out.push({ k: 'L', a: ap(m, [xs[k], ys[k]]), b: ap(m, [xs[k + 1], ys[k + 1]]) });
+          return out;
+        }
+        if (r.type === 'ATTRIB' && (first(r, 70, 0) & 1)) return [];
+        if (!o.font) { skipped['text (font not loaded)'] = (skipped['text (font not loaded)'] || 0) + 1; return []; }
+        return textPrims(r, m, o.font);
+      }
       default:
         skipped[r.type] = (skipped[r.type] || 0) + 1;
         return [];
     }
+  }
+
+  // ---- text → filled outline paths (needs an opentype.js font) ----
+  function decodeSpecial(s) {
+    return s.replace(/%%[cC]/g, 'Ø').replace(/%%[dD]/g, '°').replace(/%%[pP]/g, '±').replace(/%%[uUoOkK]/g, '').replace(/%%%/g, '%')
+      .replace(/%%(\d{3})/g, (_, n) => String.fromCharCode(+n))
+      .replace(/\\U\+([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
+  }
+  function mtextPlain(s) {
+    let out = '';
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (ch === '{' || ch === '}') continue;
+      if (ch !== '\\') { out += ch; continue; }
+      const c = s[++i];
+      if (c === undefined) break;
+      if (c === 'P') out += '\n';
+      else if (c === '~') out += ' ';
+      else if (c === '\\' || c === '{' || c === '}') out += c;
+      else if (c === 'U' && s[i + 1] === '+') { out += String.fromCharCode(parseInt(s.substr(i + 2, 4), 16)); i += 5; }
+      else if (c === 'S') { const j = s.indexOf(';', i); out += s.slice(i + 1, j < 0 ? s.length : j).replace(/[#^]/, '/'); i = j < 0 ? s.length : j; }
+      else if ('LlOoKkNX'.includes(c)) { /* toggles */ }
+      else { const j = s.indexOf(';', i); i = j < 0 ? s.length : j; } // \f..; \H..; \C..; \A..; \W..; \Q..; \T..; \p..;
+    }
+    return decodeSpecial(out);
+  }
+  function textPrims(r, m, font) {
+    const upm = font.unitsPerEm;
+    const capH = (font.tables.os2 && font.tables.os2.sCapHeight) || upm * 0.7;
+    const h = first(r, 40, 1) || 1;
+    const size = h * upm / capH;
+    const desc = font.descender * size / upm;
+    const glyphs = (s, x0, y0, sx) => {
+      // opentype path: y down, baseline at 0 → local frame y up
+      const cmds = [];
+      const cp = font.getPath(s, 0, 0, size).commands;
+      const P = (x, y) => [x0 + x * sx, y0 - y];
+      for (const c of cp) {
+        if (c.type === 'M' || c.type === 'L') cmds.push([c.type, P(c.x, c.y)]);
+        else if (c.type === 'Q') cmds.push(['Q', P(c.x1, c.y1), P(c.x, c.y)]);
+        else if (c.type === 'C') cmds.push(['C', P(c.x1, c.y1), P(c.x2, c.y2), P(c.x, c.y)]);
+        else if (c.type === 'Z') cmds.push(['Z']);
+      }
+      return cmds;
+    };
+    const width = s => font.getAdvanceWidth(s, size);
+    let local = [], M;
+    const p10 = [first(r, 10, 0), first(r, 20, 0)];
+    if (r.type === 'MTEXT') {
+      const raw = r.codes.filter(x => x[0] === 3).map(x => x[1]).join('') + str(r, 1, '');
+      const lines = mtextPlain(raw).split('\n');
+      const att = first(r, 71, 1), col = (att - 1) % 3, row = Math.floor((att - 1) / 3);
+      const pitch = h * 5 / 3 * first(r, 44, 1);
+      const W = Math.max(...lines.map(width));
+      const Ht = h + (lines.length - 1) * pitch;
+      const y0 = row === 0 ? -h : row === 1 ? Ht / 2 - h : (lines.length - 1) * pitch;
+      const bx = col === 0 ? 0 : col === 1 ? -W / 2 : -W;
+      lines.forEach((ln, k) => {
+        const lw = width(ln);
+        const x = bx + (col === 0 ? 0 : col === 1 ? (W - lw) / 2 : W - lw);
+        local.push(...glyphs(ln, x, y0 - k * pitch, 1));
+      });
+      const dx = r.codes.find(x => x[0] === 11);
+      const rot = dx ? Math.atan2(first(r, 21, 0), first(r, 11, 1)) : first(r, 50, 0) * Math.PI / 180;
+      const c = Math.cos(rot), s = Math.sin(rot);
+      M = mul(m, [c, s, -s, c, p10[0], p10[1]]);
+    } else {
+      const s = decodeSpecial(str(r, 1, ''));
+      let wf = first(r, 41, 1) || 1;
+      const ha = first(r, 72, 0), va = first(r, 73, 0), fl = first(r, 71, 0);
+      let anchor = p10, rot = first(r, 50, 0) * Math.PI / 180, sy = 1, dx = 0, dy = 0;
+      const w = width(s) * wf;
+      const p11 = [first(r, 11, p10[0]), first(r, 21, p10[1])];
+      if (ha === 3 || ha === 5) { // aligned / fit between the two points
+        const d = Math.hypot(p11[0] - p10[0], p11[1] - p10[1]);
+        rot = Math.atan2(p11[1] - p10[1], p11[0] - p10[0]);
+        if (w > 0 && d > 0) { const k = d / w; wf *= k; if (ha === 3) sy = k; }
+      } else if (ha !== 0 || va !== 0) {
+        anchor = p11;
+        dx = ha === 1 || ha === 4 ? -w / 2 : ha === 2 ? -w : 0;
+        dy = ha === 4 ? -h / 2 : va === 1 ? -desc : va === 2 ? -h / 2 : va === 3 ? -h : 0;
+      }
+      local = glyphs(s, dx, dy, wf);
+      if (sy !== 1) local = local.map(c => [c[0], ...c.slice(1).map(p => [p[0], p[1] * sy])]);
+      const mx = fl & 2 ? -1 : 1, my = fl & 4 ? -1 : 1;
+      const c = Math.cos(rot), sn = Math.sin(rot);
+      M = mul(mul(m, ocs(r)), [c * mx, sn * mx, -sn * my, c * my, anchor[0], anchor[1]]);
+    }
+    if (!local.length) return [];
+    return [{ k: 'F', cmds: local.map(c => [c[0], ...c.slice(1).map(p => ap(M, p))]) }];
   }
   function polyPrims(m, pts, bul, closed) {
     const out = [];
@@ -396,8 +514,9 @@ const DXF = (() => {
     return { paths, closedShapes };
   }
 
-  function convert(text, unitChoice) {
+  function convert(text, unitChoice, opts) {
     const doc = parse(text);
+    doc.opts = opts || {};
     const insunits = parseInt(doc.header.$INSUNITS || '0', 10);
     const measurement = doc.header.$MEASUREMENT; // 0 imperial, 1 metric
     let scale, unitNote, unitSource;
@@ -433,6 +552,16 @@ const DXF = (() => {
     for (const p of prims) {
       if (p.k === 'L') { inc(p.a); inc(p.b); }
       else if (p.k === 'P') p.pts.forEach(inc);
+      else if (p.k === 'F') {
+        let cur = null;
+        for (const c of p.cmds) {
+          if (c[0] === 'Z') continue;
+          const e = c[c.length - 1];
+          if (c[0] === 'Q' && cur) for (const t of [0.25, 0.5, 0.75]) inc([(1 - t) * (1 - t) * cur[0] + 2 * t * (1 - t) * c[1][0] + t * t * e[0], (1 - t) * (1 - t) * cur[1] + 2 * t * (1 - t) * c[1][1] + t * t * e[1]]);
+          if (c[0] === 'C' && cur) for (const t of [0.25, 0.5, 0.75]) { const u = 1 - t; inc([u * u * u * cur[0] + 3 * u * u * t * c[1][0] + 3 * u * t * t * c[2][0] + t * t * t * e[0], u * u * u * cur[1] + 3 * u * u * t * c[1][1] + 3 * u * t * t * c[2][1] + t * t * t * e[1]]); }
+          inc(e); cur = e;
+        }
+      }
       else if (p.k === 'C') { inc([p.c[0] - p.r, p.c[1] - p.r]); inc([p.c[0] + p.r, p.c[1] + p.r]); }
       else if (p.k === 'A') {
         inc(p.a); inc(p.b);
@@ -473,7 +602,9 @@ const DXF = (() => {
     let body = '';
     for (const L of res.layers) {
       if (!visibleLayers.has(L.name)) continue;
-      const { paths, closedShapes } = chain(prims.filter(p => p.layer === L.name), tol);
+      const lp = prims.filter(p => p.layer === L.name);
+      const fills = lp.filter(p => p.k === 'F');
+      const { paths, closedShapes } = chain(lp.filter(p => p.k !== 'F'), tol);
       let d = '';
       for (const path of paths) {
         const s0 = path.segs[0];
@@ -491,7 +622,12 @@ const DXF = (() => {
           d += 'M' + P(a) + 'A' + f(s.r) + ' ' + f(s.r) + ' 0 0 0 ' + P(b) + 'A' + f(s.r) + ' ' + f(s.r) + ' 0 0 0 ' + P(a) + 'Z';
         } else d += 'M' + s.pts.map(P).join('L') + 'Z';
       }
-      body += `  <path id="${esc(L.name)}" d="${d}" fill="none" stroke="${color[L.name]}" stroke-width="0.1" stroke-linecap="round" stroke-linejoin="round"/>\n`;
+      if (d) body += `  <path id="${esc(L.name)}" d="${d}" fill="none" stroke="${color[L.name]}" stroke-width="0.1" stroke-linecap="round" stroke-linejoin="round"/>\n`;
+      if (fills.length) {
+        let fd = '';
+        for (const s of fills) for (const c of s.cmds) fd += c[0] + c.slice(1).map(P).join(' ');
+        body += `  <path id="${esc(L.name)}_text" d="${fd}" fill="${color[L.name]}" stroke="none"/>\n`;
+      }
     }
     const svg = `<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="${f(W)}mm" height="${f(H)}mm" viewBox="0 0 ${f(W)} ${f(H)}">\n${body}</svg>\n`;
     return { svg, W, H, color };
@@ -511,6 +647,27 @@ if (typeof document !== 'undefined') {
   const setUnitButtons = () => document.querySelectorAll('#units button').forEach(b => b.classList.toggle('on', b.dataset.u === unitChoice));
   setUnitButtons();
   const items = [];
+  const annotBox = $('#annot'), fontMsg = $('#fontmsg');
+  let font = null, fontLoading = null;
+  const FONT_URL = 'https://cdn.jsdelivr.net/gh/hikikomori82/osifont@2e9aa86a8a09b044e08c00f5a4a2505dc3ca9f6e/osifont-lgpl3fe.ttf';
+  const OT_URL = 'https://cdn.jsdelivr.net/npm/opentype.js@1.3.4/dist/opentype.min.js';
+  function loadFont() {
+    if (font || fontLoading) return fontLoading || Promise.resolve(font);
+    fontMsg.textContent = 'loading font…';
+    fontLoading = new Promise((ok, bad) => {
+      const sc = document.createElement('script');
+      sc.src = OT_URL; sc.onload = ok; sc.onerror = () => bad(new Error('could not load opentype.js'));
+      document.head.appendChild(sc);
+    }).then(() => fetch(FONT_URL)).then(r => { if (!r.ok) throw new Error('font HTTP ' + r.status); return r.arrayBuffer(); })
+      .then(buf => { font = opentype.parse(buf); fontMsg.textContent = ''; return font; })
+      .catch(e => { fontMsg.innerHTML = '<span class="err">Font failed to load, so text is skipped (are you offline?)</span>'; fontLoading = null; return null; });
+    return fontLoading;
+  }
+  const opts = () => ({ annot: annotBox.checked, font });
+  annotBox.onchange = async () => {
+    if (annotBox.checked) await loadFont();
+    items.forEach(it => it.render(false));
+  };
   document.querySelectorAll('#units button').forEach(b => b.onclick = () => {
     unitChoice = b.dataset.u; localStorage.setItem('gf-units', unitChoice); setUnitButtons();
     items.forEach(it => it.render(false));
@@ -533,6 +690,7 @@ if (typeof document !== 'undefined') {
 
   async function handle(files) {
     files = files.filter(f => /\.dxf$/i.test(f.name));
+    if (annotBox.checked) await loadFont();
     for (const f of files.reverse()) {
       const text = await f.text();
       const card = document.createElement('div');
@@ -548,11 +706,13 @@ if (typeof document !== 'undefined') {
     const it = this;
     const fmt = (v, d) => v.toFixed(d);
     try {
-      const res = DXF.convert(it.text, unitChoice);
+      const res = DXF.convert(it.text, unitChoice, opts());
       if (it.hidden === null) it.hidden = new Set(res.layers.filter(l => l.off).map(l => l.name));
       const vis = new Set(res.layers.map(l => l.name).filter(n => !it.hidden.has(n)));
       const s = DXF.toSVG(res, vis);
-      const skippedTxt = Object.entries(res.skipped).map(([k, v]) => `${v} ${k}`).join(', ');
+      const annotTypes = ['TEXT', 'MTEXT', 'DIMENSION', 'SOLID', 'TRACE', 'LEADER'];
+      const skippedTxt = Object.entries(res.skipped).map(([k, v]) => `${v} ${k}`).join(', ')
+        + (!annotBox.checked && annotTypes.some(k => res.skipped[k]) ? ' (tick "Include text & dimensions" to keep them)' : '');
       it.card.innerHTML = `
         <div class="head">
           <div><div class="name"></div>
