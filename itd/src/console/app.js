@@ -118,7 +118,7 @@ const ui = {
   deviceTime: $('deviceTime'), deviceUnix: $('deviceUnix'), timeDrift: $('timeDrift'),
   readTimeBtn: $('readTimeBtn'), syncTimeBtn: $('syncTimeBtn'), autoSyncTime: $('autoSyncTime'),
   battery: $('battery'), readBatBtn: $('readBatBtn'),
-  txMessage: $('txMessage'), txSendBtn: $('txSendBtn'), txStatus: $('txStatus'), txOwnIdBtn: $('txOwnIdBtn'),
+  txMessage: $('txMessage'), txSendBtn: $('txSendBtn'), txStatus: $('txStatus'), txOwnIdBtn: $('txOwnIdBtn'), txRepeatBtn: $('txRepeatBtn'),
   motorPanel: $('motorPanel'), motorState: $('motorState'), motorPos: $('motorPos'), motorTarget: $('motorTarget'),
   motorCurrent: $('motorCurrent'), motorTach: $('motorTach'), motorWake: $('motorWake'), motorMode: $('motorMode'),
   motorOpenBtn: $('motorOpenBtn'), motorCloseBtn: $('motorCloseBtn'), motorStopBtn: $('motorStopBtn'), motorZeroBtn: $('motorZeroBtn'),
@@ -194,6 +194,9 @@ function setConnected(connected) {
     ui.sleepNowSeconds, ui.sleepNowBtn, ui.keepUiMode,
   ];
   ctrls.forEach(el => el.disabled = !connected);
+  // Repeat stays clickable while the link is down mid-transmission, so it can always be stopped.
+  ui.txRepeatBtn.disabled = !connected && !repeat.active;
+  if (connected) repeatOnLinkUp();
   // Motor status poll (ITS_THAT_DEEP and later builds answer --motor; older ones just print an
   // error, which is harmless): 4 Hz while the motor is moving, 1 Hz otherwise. Also keeps the
   // Bluetooth link marked active. The pot is on the driver board rail, so it is only polled in
@@ -350,6 +353,7 @@ async function connectBluetooth() {
 }
 
 async function disconnect() {
+  repeatStop('disconnected');
   state.shouldReconnect = false;
   if (state.reconnectTimer) {
     clearTimeout(state.reconnectTimer);
@@ -519,7 +523,10 @@ function handleLine(line) {
   const isKeepUiReply = line.startsWith('MSG:\tMODE ') && Date.now() - state.keepUiAt < 3000;
   if (!isLogEntry && !isMotor && !isMotorPollNoise && !isUiLog && !isKeepUiReply) {
     let cls = null;
-    if (line.startsWith('ERROR:')) cls = 'err';
+    if (line.startsWith('ERROR:')) {
+      cls = 'err';
+      if (repeat.active && /transmit disabled/i.test(line)) repeatStop('this build cannot transmit');
+    }
     else if (line.startsWith('WARN:')) cls = 'warn';
     log(line, cls);
   }
@@ -600,13 +607,82 @@ function handlePot(kv) {
 }
 
 function handleTransmit(kv) {
-  ui.txStatus.textContent = 'transmitting: ' + (kv.message ?? '?');
+  ui.txStatus.textContent = (repeat.active ? 'repeat #' + repeat.count + ': ' : '') + 'transmitting: ' + (kv.message ?? '?');
   ui.txSendBtn.disabled = true;
 }
 
 function handleTransmitDone() {
   ui.txStatus.textContent = 'done';
   ui.txSendBtn.disabled = !state.writer;
+  repeatOnTxEnd();
+}
+
+// ---- Repeat: send the same message again REPEAT_GAP_MS after each transmission ends ----------
+// All on this side; the board just sees --transmit each time. A USB board detaches while it
+// transmits and the page reconnects when it is back, so the end of a transmission is whichever
+// comes first: TRANSMITDONE, or the link coming back up after dropping. A board that neither
+// drops nor answers (nothing to transmit with) is covered by REPEAT_FALLBACK_MS.
+const REPEAT_GAP_MS = 4000;          // the gap the test transmitters use between messages
+const REPEAT_FALLBACK_MS = 30000;
+const repeat = { active: false, message: null, count: 0, awaitingEnd: false, sendWhenUp: false,
+                 gapTimer: null, fallbackTimer: null };
+
+function repeatStatus(text) { ui.txStatus.textContent = text; }
+
+function repeatSend() {
+  if (!repeat.active) return;
+  if (!state.writer) { repeat.sendWhenUp = true; repeatStatus('repeat: waiting for the link'); return; }
+  repeat.sendWhenUp = false;
+  repeat.count++;
+  repeat.awaitingEnd = true;
+  clearTimeout(repeat.fallbackTimer);
+  repeat.fallbackTimer = setTimeout(() => {
+    if (repeat.active && repeat.awaitingEnd && state.writer) repeatOnTxEnd();
+  }, REPEAT_FALLBACK_MS);
+  send('--transmit ' + repeat.message);
+  repeatStatus('repeat #' + repeat.count + ': transmitting ' + repeat.message);
+}
+
+function repeatOnTxEnd() {
+  if (!repeat.active || !repeat.awaitingEnd) return;
+  repeat.awaitingEnd = false;
+  clearTimeout(repeat.fallbackTimer);
+  clearTimeout(repeat.gapTimer);
+  repeatStatus('repeat #' + repeat.count + ' done, next in ' + REPEAT_GAP_MS / 1000 + ' s');
+  repeat.gapTimer = setTimeout(repeatSend, REPEAT_GAP_MS);
+}
+
+// The link is (back) up: that ends a transmission that took it down, or lets a send go out that
+// came due while it was down.
+function repeatOnLinkUp() {
+  if (!repeat.active) return;
+  if (repeat.awaitingEnd) repeatOnTxEnd();
+  else if (repeat.sendWhenUp) setTimeout(repeatSend, 500);   // after the reconnect's own queries
+}
+
+function repeatStart() {
+  const v = parseInt(ui.txMessage.value, 10);
+  if (!Number.isFinite(v) || v < 0 || v > 65535) return alert('Invalid message (0–65535)');
+  Object.assign(repeat, { active: true, message: v, count: 0, awaitingEnd: false, sendWhenUp: false });
+  ui.txRepeatBtn.textContent = 'Stop repeat';
+  ui.txRepeatBtn.classList.remove('secondary');
+  ui.txRepeatBtn.classList.add('danger');
+  repeatSend();
+}
+
+function repeatStop(why) {
+  const was = repeat.active;
+  repeat.active = repeat.awaitingEnd = repeat.sendWhenUp = false;
+  clearTimeout(repeat.gapTimer);
+  clearTimeout(repeat.fallbackTimer);
+  ui.txRepeatBtn.textContent = 'Repeat';
+  ui.txRepeatBtn.classList.remove('danger');
+  ui.txRepeatBtn.classList.add('secondary');
+  ui.txRepeatBtn.disabled = !state.writer;
+  if (was) {
+    repeatStatus('repeat stopped after ' + repeat.count + (why ? ' (' + why + ')' : ''));
+    log('[repeat stopped after ' + repeat.count + ' transmissions' + (why ? ': ' + why : '') + ']', 'tx');
+  }
 }
 
 function handleTime(kv) {
@@ -853,6 +929,7 @@ ui.txSendBtn.addEventListener('click', () => {
   if (!Number.isFinite(v) || v < 0 || v > 65535) return alert('Invalid message (0–65535)');
   send('--transmit ' + v);
 });
+ui.txRepeatBtn.addEventListener('click', () => (repeat.active ? repeatStop() : repeatStart()));
 // Sends the ID this modem is configured with (read from the last --config reply).
 ui.txOwnIdBtn.addEventListener('click', () => {
   const id = state.config ? parseInt(state.config.id, 10) : NaN;
