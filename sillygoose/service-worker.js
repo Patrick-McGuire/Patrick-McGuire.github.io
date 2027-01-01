@@ -1,4 +1,4 @@
-const CACHE = 'sillygoose-4971225';
+const CACHE = 'sillygoose-4997805';
 const ASSETS = ['./', './index.html', './manifest.webmanifest'];
 self.addEventListener('install', (e) => {
   self.skipWaiting();
